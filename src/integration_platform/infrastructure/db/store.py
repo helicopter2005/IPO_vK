@@ -6,13 +6,13 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from integration_platform.infrastructure.db.queue import PgTaskQueue
 from integration_platform.infrastructure.db.schema import (
     bindings,
     inbox,
     metadata,
     runs,
     steps,
-    tasks,
     writes,
 )
 
@@ -31,6 +31,7 @@ def _where(table, filters):
 class PgStore:
     def __init__(self, connection):
         self.connection = connection
+        self.queue = PgTaskQueue(connection)
 
     async def one(self, statement):
         row = (await self.connection.execute(statement)).mappings().first()
@@ -66,40 +67,6 @@ class PgStore:
     async def delete(self, table, **where):
         relation = metadata.tables[table]
         await self.connection.execute(relation.delete().where(*_where(relation, where)))
-
-
-    async def claim_task(self, worker, seconds):
-        candidate = sa.select(tasks.c.id).where(
-            tasks.c.status == "ready", tasks.c.run_at <= sa.func.clock_timestamp(),
-        ).order_by(tasks.c.priority, tasks.c.run_at, tasks.c.id).limit(1).with_for_update(
-            skip_locked=True
-        )
-        return await self.one(tasks.update().where(tasks.c.id == candidate.scalar_subquery())
-                              .values(status="running", locked_by=worker, lease_token=uuid4(),
-                                      locked_until=sa.func.clock_timestamp() + timedelta(seconds=seconds))
-                              .returning(tasks))
-
-    @staticmethod
-    def owned_task(task):
-        return (tasks.c.id == task["id"], tasks.c.lease_token == task["lease_token"],
-                tasks.c.locked_until > sa.func.clock_timestamp())
-
-    async def lock_task(self, task):
-        return await self.one(sa.select(tasks).where(*self.owned_task(task)).with_for_update())
-
-    async def heartbeat(self, task, seconds):
-        result = await self.one(tasks.update().where(*self.owned_task(task)).values(
-            locked_until=sa.func.clock_timestamp() + timedelta(seconds=seconds),
-        ).returning(tasks.c.id))
-        return result is not None
-
-    async def expired_task(self):
-        return await self.one(sa.select(tasks).where(
-            tasks.c.status == "running", tasks.c.locked_until <= sa.func.clock_timestamp(),
-        ).order_by(tasks.c.locked_until, tasks.c.id).limit(1).with_for_update(skip_locked=True))
-
-    async def notify(self):
-        await self.connection.execute(sa.select(sa.func.pg_notify("tasks_ready", "")))
 
     async def claim_binding(self, seconds):
         now = sa.func.clock_timestamp()

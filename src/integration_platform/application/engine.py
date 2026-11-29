@@ -60,12 +60,8 @@ class Engine:
 
     async def enqueue(self, store: Store, step_id: UUID, node: NodeSpec) -> None:
         connection = node.config.get("connection")
-        await store.insert("tasks", {
-            "step_run_id": step_id, "run_at": self.clock(),
-            "concurrency_key": connection if isinstance(connection, str) and not connection.startswith("=")
-            else None,
-        })
-        await store.notify()
+        key = connection if isinstance(connection, str) and not connection.startswith("=") else None
+        await store.queue.enqueue(step_id, self.clock(), key)
 
     async def advance(self, store: Store, run: Record, version: Record) -> None:
         if run["status"] != RunStatus.RUNNING:
@@ -95,7 +91,7 @@ class Engine:
 
     async def claim(self, worker: str, lease: float) -> Record | None:
         async with self.uow() as store:
-            task = await store.claim_task(worker, lease)
+            task = await store.queue.claim(worker, lease)
             if task is None:
                 return None
             step = await required(store, "step_runs", id=task["step_run_id"])
@@ -113,7 +109,7 @@ class Engine:
     async def execute_with_resources(self, task: Record, logger: Logger,
                                      resources: AsyncExitStack) -> None:
         async with self.uow() as store:
-            if await store.lock_task(task) is None:
+            if await store.queue.lock(task) is None:
                 return
             step, run, version, node = await self.load_step(store, task)
             plan = ExecutionPlan.model_validate(version["plan"])
@@ -154,7 +150,7 @@ class Engine:
             error = RetryableError("Unexpected node exception")
             bound_log.warning("node_exception", error_type=type(exc).__name__)
         async with self.uow() as store:
-            if await store.lock_task(task) is None:
+            if await store.queue.lock(task) is None:
                 bound_log.warning("task_lease_lost")
                 return
             # This lock serializes DAG advancement across completed parallel branches.
@@ -191,8 +187,7 @@ class Engine:
             "error": None, "finished_at": self.clock(),
         }, id=step["id"])
         await self.advance(store, run, version)
-        await store.delete("tasks", id=task["id"])
-        await store.notify()
+        await store.queue.complete(task)
 
     async def fail(self, store: Store, task: Record, step: Record, run: Record,
                    node: NodeSpec, error: Exception, *, inputs: Record | None = None) -> None:
@@ -204,21 +199,18 @@ class Engine:
             delay = self.registry.retries[policy.policy](policy, step["attempt"])
             if delay is not None:
                 status = StepStatus.PENDING
-                await store.update("tasks", {
-                    "run_at": self.clock() + timedelta(seconds=max(delay, error.retry_after)),
-                    "status": "ready", "locked_until": None, "locked_by": None, "lease_token": None,
-                }, id=task["id"])
+                run_at = self.clock() + timedelta(seconds=max(delay, error.retry_after))
+                await store.queue.reschedule(task, run_at)
         await store.update("step_runs", {"status": status, "error": details,
                                          "input": inputs, "finished_at": self.clock()}, id=step["id"])
         if status == StepStatus.FAILED:
             await store.update("runs", {"status": RunStatus.FAILED, "error": details,
                                         "finished_at": self.clock()}, id=run["id"])
-            await store.delete("tasks", id=task["id"])
-        await store.notify()
+            await store.queue.complete(task)
 
     async def recover_expired(self) -> bool:
         async with self.uow() as store:
-            task = await store.expired_task()
+            task = await store.queue.expired()
             if task is None:
                 return False
             step, run, _, node = await self.load_step(store, task)

@@ -3,10 +3,11 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from integration_platform.infrastructure.db.schema import metadata
 from integration_platform.interfaces.container import Container
 from integration_platform.interfaces.settings import Settings
 
@@ -27,8 +28,14 @@ async def runtime():
         url, connect_args={"server_settings": {"search_path": schema}}, pool_size=10,
     )
     try:
+        def upgrade(connection):
+            migration = Config()
+            migration.set_main_option("script_location", "integration_platform.infrastructure.db:migrations")
+            migration.attributes["connection"] = connection
+            command.upgrade(migration, "head")
+
         async with container.db.engine.begin() as connection:
-            await connection.run_sync(metadata.create_all)
+            await connection.run_sync(upgrade)
         yield container
     finally:
         await container.close()

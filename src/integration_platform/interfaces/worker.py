@@ -65,7 +65,7 @@ async def heartbeat(runtime, task, lease, executing):
         await asyncio.sleep(lease / 3)
         try:
             async with runtime.db.transaction() as store:
-                owned = await store.heartbeat(task, lease)
+                owned = await store.queue.heartbeat(task, lease)
         except Exception as exc:
             runtime.log.warning("heartbeat_failed", error_type=type(exc).__name__)
             continue

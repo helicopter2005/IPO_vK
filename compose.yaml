@@ -1,5 +1,9 @@
-x-app: &app
+x-image: &image
+  image: integration-platform:local
   build: .
+
+x-app: &app
+  <<: *image
   env_file: .env
   depends_on:
     migrate:
@@ -8,7 +12,10 @@ x-app: &app
 services:
   postgres:
     image: postgres:17-alpine
-    env_file: .env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -17,7 +24,7 @@ services:
       timeout: 3s
       retries: 30
   migrate:
-    build: .
+    <<: *image
     env_file: .env
     command: ["migrate"]
     depends_on:
@@ -28,6 +35,11 @@ services:
     command: ["api"]
     ports:
       - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
   worker:
     <<: *app
     command: ["worker"]

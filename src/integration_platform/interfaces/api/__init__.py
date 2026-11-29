@@ -93,7 +93,10 @@ def create_app(container: Container | None = None) -> FastAPI:
 
     @app.get("/health")
     async def health():
-        await runtime.db.ping()
+        try:
+            await runtime.db.ping()
+        except OSError:
+            return error_response(503, "database_unavailable", "Database operation failed")
         return {"status": "ok"}
 
     @app.post("/hooks/{token}")
