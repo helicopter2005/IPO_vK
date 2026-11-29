@@ -20,6 +20,7 @@ from integration_platform.domain.errors import (
     RetryableError,
     Unauthorized,
 )
+from integration_platform.domain.events import ChangeEvent
 from integration_platform.domain.run import RunStatus
 from integration_platform.interfaces.container import Container
 from integration_platform.interfaces.settings import Settings
@@ -41,6 +42,11 @@ class ConnectionInput(BaseModel):
     type: str
     config: Record = Field(default_factory=dict)
     secrets: Record | None = None
+
+
+class RunInput(BaseModel):
+    event: ChangeEvent
+    trigger_node_id: str | None = None
 
 
 def create_app(container: Container | None = None) -> FastAPI:
@@ -89,6 +95,19 @@ def create_app(container: Container | None = None) -> FastAPI:
     async def health():
         await runtime.db.ping()
         return {"status": "ok"}
+
+    @app.post("/hooks/{token}")
+    async def webhook(token: str, request: Request):
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > runtime.settings.webhook_max_bytes:
+                return error_response(413, "payload_too_large", "Webhook body exceeds the limit")
+            data.extend(chunk)
+        try:
+            results = await runtime.triggers.webhook(token, dict(request.headers), bytes(data))
+        except OSError:
+            return error_response(503, "database_unavailable", "Database operation failed")
+        return {"events": results}
 
     @admin.get("/node-types")
     async def node_types():
@@ -230,6 +249,26 @@ def create_app(container: Container | None = None) -> FastAPI:
     async def retry_step(run_id: UUID, node_id: str):
         async with runtime.db.transaction() as db:
             return await runtime.engine.retry(db, run_id, node_id)
+
+    @admin.post("/flows/{flow_id}/run", status_code=202)
+    async def manual_run(flow_id: UUID, body: RunInput):
+        async with runtime.db.transaction() as db:
+            return await runtime.triggers.manual(db, flow_id, body.event, body.trigger_node_id)
+
+    @admin.get("/inbox")
+    async def inbox(flow_id: UUID | None = None, status: str | None = None,
+                    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+                    offset: Annotated[int, Query(ge=0)] = 0):
+        filters = {key: value for key, value in {"flow_id": flow_id, "status": status}.items()
+                   if value is not None}
+        async with runtime.db.transaction() as db:
+            return await db.list("inbox_messages", order="-received_at", limit=limit,
+                                 offset=offset, **filters)
+
+    @admin.post("/inbox/{message_id}/replay", status_code=202)
+    async def replay(message_id: UUID):
+        async with runtime.db.transaction() as db:
+            return await runtime.triggers.replay(db, message_id)
 
     app.include_router(admin)
     return app

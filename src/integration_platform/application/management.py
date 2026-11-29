@@ -79,7 +79,8 @@ class Management:
         }
         await store.insert("flow_versions", values)
         for node in FlowDefinition.model_validate(draft).nodes:
-            kind = self.registry.nodes[node.type].trigger_kind
+            descriptor = self.registry.nodes[node.type]
+            kind = descriptor.trigger_kind
             if kind is None:
                 continue
             prior = bindings.get(node.id, {})
@@ -87,8 +88,9 @@ class Management:
             due = None
             schedule = None
             if kind in {"poll", "schedule"}:
-                schedule = {key: node.config[key] for key in ("interval_seconds", "cron")
-                            if node.config.get(key) is not None}
+                resolved = descriptor.config_model.model_validate(node.config).model_dump()
+                schedule = {key: resolved[key] for key in ("interval_seconds", "cron")
+                            if resolved.get(key) is not None}
                 # The scheduler derives later ticks from the stored due time.
                 due = prior.get("next_run_at") if comparable and prior.get("schedule") == schedule else None
                 due = due or self.clock() + timedelta(seconds=schedule.get("interval_seconds", 0))

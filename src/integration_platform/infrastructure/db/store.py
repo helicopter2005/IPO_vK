@@ -6,7 +6,15 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from integration_platform.infrastructure.db.schema import metadata, tasks
+from integration_platform.infrastructure.db.schema import (
+    bindings,
+    inbox,
+    metadata,
+    runs,
+    steps,
+    tasks,
+    writes,
+)
 
 
 def _where(table, filters):
@@ -92,6 +100,30 @@ class PgStore:
 
     async def notify(self):
         await self.connection.execute(sa.select(sa.func.pg_notify("tasks_ready", "")))
+
+    async def claim_binding(self, seconds):
+        now = sa.func.clock_timestamp()
+        candidate = sa.select(bindings.c.id).where(
+            bindings.c.enabled, bindings.c.next_run_at <= now,
+            sa.or_(bindings.c.locked_until.is_(None), bindings.c.locked_until <= now),
+        ).order_by(bindings.c.next_run_at, bindings.c.id).limit(1).with_for_update(skip_locked=True)
+        return await self.one(bindings.update().where(bindings.c.id == candidate.scalar_subquery())
+                              .values(locked_until=now + timedelta(seconds=seconds),
+                                      lease_token=uuid4()).returning(bindings))
+
+    async def purge(self, cutoff):
+        active = sa.select(steps.c.id).where(
+            steps.c.run_id == runs.c.id, steps.c.status.in_(("pending", "running"))
+        ).exists()
+        candidates = await self.connection.scalars(sa.select(runs.c.id).where(
+            runs.c.finished_at < cutoff, ~active
+        ).limit(1000).with_for_update(skip_locked=True))
+        ids = list(candidates)
+        if ids:
+            await self.connection.execute(runs.delete().where(runs.c.id.in_(ids), ~active))
+        linked = sa.select(runs.c.id).where(runs.c.inbox_id == inbox.c.id).exists()
+        await self.connection.execute(inbox.delete().where(inbox.c.received_at < cutoff, ~linked))
+        await self.connection.execute(writes.delete().where(writes.c.written_at < cutoff))
 
 
 class Database:

@@ -38,3 +38,18 @@ def worker(concurrency: int = typer.Option(4, min=1)) -> None:
             await runtime.close()
 
     asyncio.run(main())
+
+
+@app.command()
+def scheduler() -> None:
+    from integration_platform.interfaces.container import Container
+    from integration_platform.interfaces.scheduler import run_scheduler
+
+    async def main():
+        runtime = Container(Settings())
+        try:
+            await run_scheduler(runtime)
+        finally:
+            await runtime.close()
+
+    asyncio.run(main())

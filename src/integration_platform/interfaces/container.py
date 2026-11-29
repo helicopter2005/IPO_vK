@@ -6,6 +6,7 @@ import structlog
 
 from integration_platform.application.engine import Engine
 from integration_platform.application.management import Management
+from integration_platform.application.triggers import Triggers
 from integration_platform.infrastructure.concurrency import ProcessLimiter
 from integration_platform.infrastructure.db.store import Database
 from integration_platform.infrastructure.expressions import JmesPathEvaluator
@@ -31,6 +32,7 @@ class Container:
         self.management = Management(self.registry, self.expressions, self.cipher, self.clock)
         self.engine = Engine(self.db.transaction, self.registry, self.expressions, self.cipher,
                              self.clock, ProcessLimiter())
+        self.triggers = Triggers(self.engine)
         self.log = structlog.get_logger()
 
     async def close(self):
