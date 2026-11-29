@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "name": "Сделка Битрикс24 → заказ в 1С",
+  "settings": {
+    "loop_guard": { "ignore_integration_author": true }
+  },
+  "nodes": [
+    {
+      "id": "deal_webhook",
+      "type": "bitrix24.webhook",
+      "config": { "connection": "b24_main", "events": ["ONCRMDEALADD", "ONCRMDEALUPDATE"] },
+      "position": { "x": 0, "y": 0 }
+    },
+    {
+      "id": "deal_poll",
+      "type": "bitrix24.poll",
+      "config": {
+        "connection": "b24_main",
+        "entity": "deal",
+        "interval_seconds": 900,
+        "overlap_seconds": 120
+      },
+      "position": { "x": 0, "y": 160 }
+    },
+    {
+      "id": "get_deal",
+      "type": "bitrix24.get_entity",
+      "config": { "connection": "b24_main", "entity": "deal", "id": "=trigger.entity_id" }
+    },
+    {
+      "id": "echo_check",
+      "type": "guard.echo",
+      "config": {
+        "connection": "b24_main",
+        "entity_type": "deal",
+        "entity_id": "=trigger.entity_id",
+        "fields": "=nodes.get_deal",
+        "compare": ["TITLE", "OPPORTUNITY", "STAGE_ID"],
+        "ttl_seconds": 600
+      }
+    },
+    {
+      "id": "enrich",
+      "type": "http.request",
+      "config": {
+        "method": "POST",
+        "url": "https://enrich.example.com/api/company",
+        "body": { "inn": "=nodes.get_deal.UF_CRM_INN" },
+        "timeout_seconds": 10
+      },
+      "retry": { "policy": "exponential", "max_attempts": 6, "initial_seconds": 5, "max_seconds": 600 }
+    },
+    {
+      "id": "map_order",
+      "type": "transform.map",
+      "config": {
+        "mapping": {
+          "Description": "=nodes.get_deal.TITLE",
+          "СуммаДокумента": "=nodes.get_deal.OPPORTUNITY",
+          "Контрагент_ИНН": "=nodes.enrich.body.inn"
+        }
+      }
+    },
+    {
+      "id": "upsert_1c",
+      "type": "onec.upsert",
+      "config": {
+        "connection": "onec_main",
+        "entity_set": "Document_ЗаказКлиента",
+        "link": {
+          "source_connection": "b24_main",
+          "source_entity_type": "deal",
+          "source_entity_id": "=trigger.entity_id"
+        },
+        "data": "=nodes.map_order"
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "deal_webhook", "target": "get_deal" },
+    { "id": "e2", "source": "deal_poll", "target": "get_deal" },
+    { "id": "e3", "source": "get_deal", "target": "echo_check" },
+    { "id": "e4", "source": "echo_check", "target": "enrich" },
+    { "id": "e5", "source": "enrich", "target": "map_order" },
+    { "id": "e6", "source": "map_order", "target": "upsert_1c" }
+  ]
+}

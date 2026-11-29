@@ -1,0 +1,373 @@
+import asyncio
+import json
+import re
+from datetime import timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import respx
+
+from integration_platform.interfaces.api import create_app
+from integration_platform.interfaces.scheduler import fire
+
+EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "bitrix_deal_to_1c.json"
+ENTITY_SET = "Document_ЗаказКлиента"
+BITRIX_URL = "https://bitrix.example.test/rest/demo/"
+ONEC_URL = "https://onec.example.test/odata/standard.odata/"
+
+
+class Systems:
+    def __init__(self, runtime, router):
+        self.runtime = runtime
+        self.token = uuid4().hex
+        self.modified = runtime.clock().replace(microsecond=0)
+        self.order_revision = self.modified
+        self.orders = {}
+        self.creates = 0
+        self.updates = 0
+        self.unavailable = 0
+        self.enrichment_calls = 0
+        self.reject = False
+        self.hold_response = False
+        self.created = asyncio.Event()
+        router.post(BITRIX_URL + "crm.deal.get").mock(return_value=httpx.Response(200, json={
+            "result": {"ID": "7", "TITLE": "  Demo order  ", "OPPORTUNITY": 100.0,
+                       "STAGE_ID": "NEW", "UF_CRM_INN": "123"},
+        }))
+        router.post(BITRIX_URL + "crm.deal.list").mock(side_effect=self.list_deals)
+        router.post(BITRIX_URL + "crm.deal.update").mock(side_effect=self.update_deal)
+        router.post("https://enrich.example.com/api/company").mock(side_effect=self.enrich)
+        router.route(url__regex=re.compile(r"^https://onec\.example\.test/odata/")).mock(
+            side_effect=self.onec
+        )
+
+    def list_deals(self, request):
+        params = json.loads(request.content)
+        assert ">DATE_MODIFY" in params["FILTER"]
+        return httpx.Response(200, json={"result": [
+            {"ID": "7", "DATE_MODIFY": self.modified.isoformat(), "MODIFY_BY_ID": "23"}
+        ]})
+
+    def update_deal(self, _):
+        self.updates += 1
+        return httpx.Response(200, json={"result": True})
+
+    def enrich(self, request):
+        self.enrichment_calls += 1
+        if self.enrichment_calls <= self.unavailable:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"inn": json.loads(request.content)["inn"]})
+
+    async def onec(self, request):
+        assert request.headers["authorization"].startswith("Basic ")
+        path = urlsplit(str(request.url)).path
+        guid = re.search(r"guid'([^']+)'", path)
+        if request.method == "GET" and guid:
+            return httpx.Response(200, json=self.orders[guid[1]])
+        if request.method == "GET":
+            params = request.url.params
+            marker = re.fullmatch(r"IntegrationKey eq '([a-f0-9]+)'", params["$filter"])
+            if marker:
+                items = [row for row in self.orders.values() if row["IntegrationKey"] == marker[1]]
+            else:
+                items = list(self.orders.values()) if params.get("$skip") == "0" else []
+            return httpx.Response(200, json={"value": items})
+        if self.reject:
+            return httpx.Response(400)
+        if request.method == "PATCH":
+            self.orders[guid[1]].update(json.loads(request.content))
+            return httpx.Response(204)
+        assert request.method == "POST"
+        self.creates += 1
+        key = str(uuid4())
+        record = {"Ref_Key": key, **json.loads(request.content), "Modified": self.order_revision.isoformat(),
+                  "Author": "77"}
+        self.orders[key] = record
+        self.created.set()
+        if self.hold_response:
+            await asyncio.Event().wait()
+        return httpx.Response(201, json=record)
+
+    async def create_connections(self, api):
+        configs = [
+            {"name": "b24_main", "type": "bitrix24",
+             "config": {"requests_per_second": 100, "integration_user_id": "99"},
+             "secrets": {"base_url": BITRIX_URL, "application_token": self.token}},
+            {"name": "onec_main", "type": "onec",
+             "config": {"base_url": ONEC_URL, "idempotency_field": "IntegrationKey",
+                        "integration_user_id": "77"},
+             "secrets": {"username": "demo", "password": uuid4().hex}},
+        ]
+        for config in configs:
+            response = await api.post("/connections", json=config)
+            assert response.status_code == 201, response.text
+            assert response.json()["secrets"] == "********"
+            assert self.token not in response.text
+
+    def webhook(self, *, revision=True):
+        params = {
+            "event": "ONCRMDEALUPDATE", "ts": str(int(self.modified.timestamp())),
+            "data[FIELDS][ID]": "7", "auth[application_token]": self.token,
+        }
+        if revision:
+            params["data[FIELDS][DATE_MODIFY]"] = self.modified.isoformat()
+        return params
+
+
+async def publish(api, graph):
+    draft = await api.post("/flows", json={"definition": graph})
+    assert draft.status_code == 201, draft.text
+    flow_id = draft.json()["id"]
+    version = await api.post(f"/flows/{flow_id}/publish")
+    assert version.status_code == 201, version.text
+    return flow_id, version.json()["id"]
+
+
+@pytest.fixture
+async def system(runtime):
+    with respx.mock(assert_all_called=False) as router:
+        systems = Systems(runtime, router)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(runtime)), base_url="http://local",
+            headers={"X-API-Key": runtime.settings.api_key.get_secret_value()},
+        ) as api:
+            await systems.create_connections(api)
+            yield systems, api
+
+
+@pytest.fixture
+async def scenario(system):
+    remote, api = system
+    graph = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    graph["nodes"][4]["retry"] = {"policy": "fixed", "initial_seconds": 0.05}
+    graph["nodes"][-1]["retry"] = {"policy": "fixed", "initial_seconds": 0}
+    flow_id, version_id = await publish(api, graph)
+    bindings = (await api.get(f"/flows/{flow_id}/triggers")).json()
+    hook = next(binding["webhook_url"] for binding in bindings if binding["kind"] == "webhook")
+    return remote, api, graph, flow_id, version_id, hook
+
+
+async def drain(runtime):
+    for _ in range(30):
+        task = await runtime.engine.claim("e2e", 5)
+        if task is None:
+            async with runtime.db.transaction() as store:
+                ready = await store.find("tasks", status="ready")
+            if ready is None:
+                return
+            await asyncio.sleep(max(0, (ready["run_at"] - runtime.clock()).total_seconds()) + 0.005)
+        else:
+            await runtime.engine.execute(task, runtime.log)
+    pytest.fail("Task queue did not drain")
+
+
+async def poll_now(runtime, flow_id):
+    async with runtime.db.transaction() as store:
+        await store.update("trigger_bindings", {"next_run_at": runtime.clock() - timedelta(seconds=1)},
+                           enabled=True, kind="poll", flow_id=UUID(flow_id))
+        binding = await store.claim_binding(5)
+    assert binding["flow_id"] == UUID(flow_id)
+    await fire(runtime, binding)
+
+
+async def assert_succeeded(api, run_id):
+    response = await api.get(f"/runs/{run_id}")
+    assert response.status_code == 200, response.text
+    run = response.json()
+    assert run["status"] == "succeeded", run
+    return run
+
+
+async def test_webhook_writes_onec_and_is_deduplicated(scenario):
+    remote, api, _, flow_id, _, hook = scenario
+    response = await api.post(hook, data=remote.webhook())
+    assert response.status_code == 200, response.text
+    run_id = response.json()["events"][0]["run_id"]
+    assert (await api.post(hook, data=remote.webhook())).json() == {"events": [{"status": "duplicate"}]}
+    await drain(remote.runtime)
+    await assert_succeeded(api, run_id)
+    async with remote.runtime.db.transaction() as store:
+        links = await store.list("entity_links")
+        assert len(links) == 1 and links[0]["source_entity_id"] == "7"
+        assert links[0]["target_entity_id"] in remote.orders
+    assert remote.creates == 1
+    assert len((await api.get("/inbox", params={"flow_id": flow_id})).json()) == 1
+
+
+async def test_poll_and_webhook_share_revision(scenario):
+    remote, api, _, flow_id, _, hook = scenario
+    await api.post(hook, data=remote.webhook())
+    await poll_now(remote.runtime, flow_id)
+    await drain(remote.runtime)
+    runs = (await api.get("/runs")).json()
+    assert len(runs) == 1
+    await assert_succeeded(api, runs[0]["id"])
+    bindings = (await api.get(f"/flows/{flow_id}/triggers")).json()
+    assert next(binding for binding in bindings if binding["kind"] == "poll")["cursor"]
+
+
+async def test_poll_rolls_back_inbox_and_cursor_together(scenario, monkeypatch):
+    remote, api, _, flow_id, _, _ = scenario
+    runtime = remote.runtime
+    ingest = runtime.triggers.ingest
+
+    async def fail_after_ingest(*args):
+        await ingest(*args)
+        raise RuntimeError("simulated poll transaction failure")
+
+    monkeypatch.setattr(runtime.triggers, "ingest", fail_after_ingest)
+    await poll_now(runtime, flow_id)
+    assert (await api.get("/inbox")).json() == []
+    assert (await api.get("/runs")).json() == []
+    bindings = (await api.get(f"/flows/{flow_id}/triggers")).json()
+    assert next(binding for binding in bindings if binding["kind"] == "poll")["cursor"] is None
+
+
+async def test_webhook_authentication_and_body_limit(scenario):
+    remote, api, _, _, _, hook = scenario
+    payload = remote.webhook()
+    payload["auth[application_token]"] = uuid4().hex
+    denied = await api.post(hook, data=payload)
+    assert denied.status_code == 401
+    too_large = await api.post(hook, content=b"x" * (remote.runtime.settings.webhook_max_bytes + 1))
+    assert too_large.status_code == 413
+    assert (await api.get("/inbox")).json() == []
+
+
+async def test_worker_lost_after_remote_create(scenario):
+    remote, api, _, _, _, hook = scenario
+    run_id = (await api.post(hook, data=remote.webhook())).json()["events"][0]["run_id"]
+    runtime = remote.runtime
+    for _ in range(4):
+        task = await runtime.engine.claim("before-upsert", 5)
+        await runtime.engine.execute(task, runtime.log)
+    remote.hold_response = True
+    task = await runtime.engine.claim("lost-worker", 0.3)
+    worker = asyncio.create_task(runtime.engine.execute(task, runtime.log))
+    await asyncio.wait_for(remote.created.wait(), timeout=2)
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+    await asyncio.sleep(0.35)
+    assert await runtime.engine.recover_expired()
+    await drain(runtime)
+    run = await assert_succeeded(api, run_id)
+    assert next(step for step in run["steps"] if step["node_id"] == "upsert_1c")["attempt"] == 2
+    assert remote.creates == 1
+    assert len(remote.orders) == 1
+
+
+async def test_retries_transient_enrichment(scenario):
+    remote, api, _, _, _, hook = scenario
+    remote.unavailable = 3
+    run_id = (await api.post(hook, data=remote.webhook())).json()["events"][0]["run_id"]
+    runtime = remote.runtime
+    for _ in range(3):
+        task = await runtime.engine.claim("initial", 5)
+        await runtime.engine.execute(task, runtime.log)
+    async with runtime.db.transaction() as store:
+        scheduled = await store.find("tasks", status="ready")
+        assert scheduled["run_at"] > runtime.clock()
+    await drain(runtime)
+    run = await assert_succeeded(api, run_id)
+    assert next(step for step in run["steps"] if step["node_id"] == "enrich")["attempt"] == 4
+
+
+async def test_retry_permanent_onec_failure_manually(scenario):
+    remote, api, _, _, _, hook = scenario
+    remote.reject = True
+    run_id = (await api.post(hook, data=remote.webhook())).json()["events"][0]["run_id"]
+    await drain(remote.runtime)
+    broken = (await api.get(f"/runs/{run_id}")).json()
+    assert broken["status"] == "failed"
+    step = next(step for step in broken["steps"] if step["node_id"] == "upsert_1c")
+    assert step["error"]["code"] == "permanent"
+    assert step["attempt"] == 1
+    remote.reject = False
+    restarted = await api.post(f"/runs/{run_id}/steps/upsert_1c/retry")
+    assert restarted.status_code == 200, restarted.text
+    await drain(remote.runtime)
+    await assert_succeeded(api, run_id)
+    assert remote.creates == 1
+
+
+@pytest.mark.parametrize("ignore_author", [True, False])
+async def test_bidirectional_echo_protection(scenario, ignore_author):
+    remote, api, _, _, _, hook = scenario
+    await api.post(hook, data=remote.webhook())
+    await drain(remote.runtime)
+    reverse = {
+        "name": "reverse",
+        "settings": {"loop_guard": {"ignore_integration_author": ignore_author}},
+        "nodes": [
+            {"id": "poll", "type": "onec.poll", "config": {
+                "entity_set": ENTITY_SET, "connection": "onec_main", "modified_field": "Modified",
+                "author_field": "Author", "interval_seconds": 60}},
+            {"id": "read", "type": "onec.get", "config": {
+                "entity_set": ENTITY_SET, "connection": "onec_main", "id": "=trigger.entity_id"}},
+            {"id": "echo", "type": "guard.echo", "config": {
+                "entity_type": ENTITY_SET, "connection": "onec_main", "entity_id": "=trigger.entity_id",
+                "fields": "=nodes.read", "compare": ["Description", "СуммаДокумента"]}},
+            {"id": "write", "type": "bitrix24.update_entity", "config": {
+                "entity": "deal", "connection": "b24_main", "id": "7",
+                "data": {"TITLE": "=nodes.read.Description"}}},
+        ],
+        "edges": [
+            {"id": "1", "source": "poll", "target": "read"},
+            {"id": "2", "source": "read", "target": "echo"},
+            {"id": "3", "source": "echo", "target": "write"},
+        ],
+    }
+    flow_id, _ = await publish(api, reverse)
+    await poll_now(remote.runtime, flow_id)
+    await drain(remote.runtime)
+    assert remote.updates == 0
+    inbox = (await api.get("/inbox", params={"flow_id": flow_id})).json()
+    assert len(inbox) == 1
+    if ignore_author:
+        assert inbox[0]["status"] == "ignored_echo"
+        assert inbox[0]["run_id"] is None
+    else:
+        run = await assert_succeeded(api, inbox[0]["run_id"])
+        assert next(step for step in run["steps"] if step["node_id"] == "echo")["status"] == "stopped"
+
+
+async def test_publish_keeps_active_run_on_original_version(scenario):
+    remote, api, graph, flow_id, version_id, hook = scenario
+    run_id = (await api.post(hook, data=remote.webhook())).json()["events"][0]["run_id"]
+    graph["nodes"][-2]["config"]["mapping"]["Description"] = "Changed draft"
+    await api.put(f"/flows/{flow_id}", json={"definition": graph})
+    assert (await api.post(f"/flows/{flow_id}/publish")).status_code == 201
+    assert any(item.get("webhook_url") == hook
+               for item in (await api.get(f"/flows/{flow_id}/triggers")).json())
+    await drain(remote.runtime)
+    assert (await assert_succeeded(api, run_id))["flow_version_id"] == version_id
+    assert next(iter(remote.orders.values()))["Description"] == "  Demo order  "
+
+
+async def test_disabled_webhook_is_replayable(scenario):
+    remote, api, _, flow_id, _, hook = scenario
+    await api.post(f"/flows/{flow_id}/disable")
+    response = await api.post(hook, data=remote.webhook(revision=False))
+    assert response.json()["events"][0]["status"] == "ignored_disabled"
+    inbox = (await api.get("/inbox", params={"flow_id": flow_id})).json()
+    assert len(inbox) == 1 and inbox[0]["run_id"] is None
+    assert remote.token not in json.dumps(inbox)
+    await api.post(f"/flows/{flow_id}/enable")
+    run_id = (await api.post(f"/inbox/{inbox[0]['id']}/replay")).json()["run_id"]
+    await drain(remote.runtime)
+    await assert_succeeded(api, run_id)
+
+
+async def test_publish_rejects_cycle(scenario):
+    _, api, graph, flow_id, _, _ = scenario
+    graph["edges"].append({"id": "cycle", "source": "upsert_1c", "target": "get_deal"})
+    saved = await api.put(f"/flows/{flow_id}", json={"definition": graph})
+    assert saved.status_code == 200
+    response = await api.post(f"/flows/{flow_id}/publish")
+    assert response.status_code == 422
+    cycle = next(issue for issue in response.json()["error"]["details"] if issue["code"] == "cycle")
+    assert set(cycle["related_nodes"]) == {"get_deal", "echo_check", "enrich", "map_order", "upsert_1c"}
