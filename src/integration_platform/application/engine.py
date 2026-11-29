@@ -1,3 +1,4 @@
+from contextlib import AsyncExitStack
 from datetime import timedelta
 from uuid import UUID, uuid4
 
@@ -7,6 +8,7 @@ from integration_platform.application.management import required
 from integration_platform.application.ports import (
     Clock,
     ConcurrencyLimiter,
+    EntityLock,
     ExpressionEvaluator,
     Logger,
     NodeContext,
@@ -27,13 +29,15 @@ from integration_platform.domain.run import TERMINAL, RunStatus, StepStatus
 
 class Engine:
     def __init__(self, uow: UnitOfWork, registry: Registry, evaluator: ExpressionEvaluator,
-                 cipher: SecretCipher, clock: Clock, limiter: ConcurrencyLimiter) -> None:
+                 cipher: SecretCipher, clock: Clock, limiter: ConcurrencyLimiter,
+                 entity_lock: EntityLock) -> None:
         self.uow = uow
         self.registry = registry
         self.evaluator = evaluator
         self.cipher = cipher
         self.clock = clock
         self.limiter = limiter
+        self.entity_lock = entity_lock
 
     async def start(self, store: Store, version: Record, trigger_id: str, event: ChangeEvent,
                     inbox_id: UUID | None = None) -> Record:
@@ -103,7 +107,14 @@ class Engine:
             return task
 
     async def execute(self, task: Record, logger: Logger) -> None:
+        async with AsyncExitStack() as resources:
+            await self.execute_with_resources(task, logger, resources)
+
+    async def execute_with_resources(self, task: Record, logger: Logger,
+                                     resources: AsyncExitStack) -> None:
         async with self.uow() as store:
+            if await store.lock_task(task) is None:
+                return
             step, run, version, node = await self.load_step(store, task)
             plan = ExecutionPlan.model_validate(version["plan"])
             finished = {item["node_id"]: item["output"]
@@ -112,7 +123,7 @@ class Engine:
             outputs = {key: finished[key] for key in plan.ancestors[node.id] if key in finished}
         context = NodeContext(
             run["id"], run["flow_id"], node.id, step["attempt"], run["correlation_id"], trigger,
-            outputs, self.uow, self.cipher, logger, self.clock,
+            outputs, self.uow, self.cipher, logger, self.clock, self.entity_lock, resources,
         )
         bound_log = logger.bind(
             run_id=str(context.run_id), flow_id=str(context.flow_id), node_id=context.node_id,

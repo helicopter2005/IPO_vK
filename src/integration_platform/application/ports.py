@@ -1,5 +1,5 @@
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -39,6 +39,7 @@ class Store(Protocol):
 
 
 UnitOfWork = Callable[[], AbstractAsyncContextManager[Store]]
+EntityLock = Callable[[str], AbstractAsyncContextManager[None]]
 
 
 class SecretCipher(Protocol):
@@ -105,12 +106,17 @@ class NodeContext:
     cipher: SecretCipher
     log: Logger
     clock: Clock
+    entity_lock: EntityLock
+    resources: AsyncExitStack
     writes: list[Record] = field(default_factory=list)
     links: list[Record] = field(default_factory=list)
 
     @property
     def idempotency_key(self) -> str:
         return f"{self.run_id}:{self.node_id}"
+
+    async def lock_entity(self, key: str) -> None:
+        await self.resources.enter_async_context(self.entity_lock(key))
 
     async def connection(self, name: str) -> Record:
         from integration_platform.domain.errors import PermanentError
@@ -128,11 +134,14 @@ class PollResult:
     cursor: Record | None
 
 
-class TriggerHandler(Protocol):
+class WebhookTrigger(Protocol):
     def authenticate(
         self, headers: Record, body: bytes, config: BaseModel, connection: Record
     ) -> None: ...
     def parse(self, headers: Record, body: bytes, config: BaseModel) -> list[ChangeEvent]: ...
+
+
+class PollingSource(Protocol):
     async def poll(
         self, config: BaseModel, connection: Record, cursor: Record | None, now: datetime
     ) -> PollResult: ...
@@ -150,7 +159,8 @@ class NodeType:
     handles: frozenset[str] = frozenset()
     default_retry: RetryConfig = field(default_factory=RetryConfig)
     trigger_kind: str | None = None
-    trigger: TriggerHandler | None = None
+    webhook: WebhookTrigger | None = None
+    polling: PollingSource | None = None
 
 
 @dataclass(frozen=True)

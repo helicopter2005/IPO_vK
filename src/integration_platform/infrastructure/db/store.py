@@ -129,6 +129,15 @@ class PgStore:
 class Database:
     def __init__(self, url):
         self.engine = create_async_engine(url, pool_pre_ping=True)
+        self.lock_engine = create_async_engine(url, poolclass=sa.pool.NullPool)
+
+    @asynccontextmanager
+    async def entity_lock(self, key):
+        # Independent connections avoid starving the queue and heartbeat pool.
+        async with self.lock_engine.begin() as connection:
+            await connection.execute(sa.text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                                     {"key": key})
+            yield
 
     @asynccontextmanager
     async def transaction(self):
@@ -141,3 +150,4 @@ class Database:
 
     async def close(self):
         await self.engine.dispose()
+        await self.lock_engine.dispose()

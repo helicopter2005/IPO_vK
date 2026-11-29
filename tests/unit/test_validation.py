@@ -1,10 +1,12 @@
+from httpx import AsyncClient
+
 from integration_platform.application.validation import resolve, validate
 from integration_platform.domain.flow import FlowDefinition
 from integration_platform.infrastructure.expressions import JmesPathEvaluator
 from integration_platform.infrastructure.registry import build_registry
 
 
-def test_graph_validates_configs_and_scopes():
+async def test_graph_validates_configs_and_scopes():
     flow = FlowDefinition.model_validate({
         "name": "test",
         "nodes": [
@@ -16,7 +18,8 @@ def test_graph_validates_configs_and_scopes():
                   {"id": "b", "source": "trigger", "target": "other"}],
     })
     evaluator = JmesPathEvaluator()
-    registry = build_registry()
+    async with AsyncClient() as client:
+        registry = build_registry(client)
     _, issues = validate(flow, registry, evaluator)
     assert {issue.code for issue in issues} == {"invalid_config", "invalid_expression"}
     flow.nodes[1].config["mapping"]["value"] = "=nodes.trigger.entity_id"

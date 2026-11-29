@@ -44,7 +44,8 @@ def validate(flow: FlowDefinition, registry: Registry, evaluator: ExpressionEval
         except ValidationError as error:
             for detail in error.errors(include_input=False, include_context=False, include_url=False):
                 path = detail["loc"]
-                if node_type.trigger_kind or not any(path[:len(field)] == field for field in dynamic):
+                if (node_type.trigger_kind or detail["type"] == "extra_forbidden"
+                        or not any(path[:len(field)] == field for field in dynamic)):
                     issues.append(Issue(code="invalid_config", message=f"{path}: {detail['msg']}",
                                         node_id=node.id))
         for _, expression in found:

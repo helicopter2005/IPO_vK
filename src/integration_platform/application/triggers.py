@@ -62,11 +62,11 @@ class Triggers:
             config = descriptor.config_model.model_validate(node.config)
             connection = await required(store, "connections", name=node.config["connection"])
             connection["secrets"] = self.engine.cipher.decrypt(connection["secrets"])
-            assert descriptor.trigger is not None
-            descriptor.trigger.authenticate(headers, body, config, connection)
+            assert descriptor.webhook is not None
+            descriptor.webhook.authenticate(headers, body, config, connection)
             return [
                 await self.ingest(store, flow, version, binding, event, "webhook")
-                for event in descriptor.trigger.parse(headers, body, config)
+                for event in descriptor.webhook.parse(headers, body, config)
             ]
 
     async def manual(self, store: Store, flow_id: UUID, event: ChangeEvent,
@@ -125,8 +125,10 @@ class Triggers:
             config = descriptor.config_model.model_validate(node.config)
             connection = await required(store, "connections", name=node.config["connection"])
             connection["secrets"] = self.engine.cipher.decrypt(connection["secrets"])
-        assert descriptor.trigger is not None
-        polled = await descriptor.trigger.poll(config, connection, binding["cursor"], self.engine.clock())
+        assert descriptor.polling is not None
+        polled = await descriptor.polling.poll(
+            config, connection, binding["cursor"], version["created_at"],
+        )
         return version, polled.events, polled.cursor
 
     async def finish(self, binding: Record, version: Record, events: list[ChangeEvent],
