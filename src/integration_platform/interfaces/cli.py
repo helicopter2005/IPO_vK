@@ -8,6 +8,14 @@ app = typer.Typer(no_args_is_help=True)
 
 
 @app.command()
+def api(host: str = "0.0.0.0", port: int = 8000) -> None:
+    import uvicorn
+
+    uvicorn.run("integration_platform.interfaces.api:create_app", factory=True,
+                host=host, port=port, access_log=False)
+
+
+@app.command()
 def migrate() -> None:
     config = Config()
     config.set_main_option("script_location", "integration_platform.infrastructure.db:migrations")
