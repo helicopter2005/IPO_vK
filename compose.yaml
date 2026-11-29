@@ -1,0 +1,41 @@
+x-app: &app
+  build: .
+  env_file: .env
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    env_file: .env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  migrate:
+    build: .
+    env_file: .env
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    <<: *app
+    command: ["api"]
+    ports:
+      - "127.0.0.1:8000:8000"
+  worker:
+    <<: *app
+    command: ["worker"]
+    restart: on-failure
+  scheduler:
+    <<: *app
+    command: ["scheduler"]
+    restart: on-failure
+
+volumes:
+  postgres_data:
