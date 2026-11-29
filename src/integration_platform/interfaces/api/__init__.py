@@ -1,10 +1,11 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from hmac import compare_digest
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Header, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -19,6 +20,7 @@ from integration_platform.domain.errors import (
     RetryableError,
     Unauthorized,
 )
+from integration_platform.domain.run import RunStatus
 from integration_platform.interfaces.container import Container
 from integration_platform.interfaces.settings import Settings
 
@@ -204,6 +206,30 @@ def create_app(container: Container | None = None) -> FastAPI:
         except (PermanentError, RetryableError):
             return {"status": "failed"}
         return {"status": "ok"}
+
+    @admin.get("/runs")
+    async def runs(flow_id: UUID | None = None, status: RunStatus | None = None,
+                   from_date: Annotated[datetime | None, Query(alias="from")] = None,
+                   to: datetime | None = None, limit: Annotated[int, Query(ge=1, le=200)] = 50,
+                   offset: Annotated[int, Query(ge=0)] = 0):
+        filters = {key: value for key, value in {
+            "flow_id": flow_id, "status": status, "started_at__gte": from_date, "started_at__lte": to,
+        }.items() if value is not None}
+        if any(date is not None and date.tzinfo is None for date in (from_date, to)):
+            raise PlatformError("Time filters must include a time zone")
+        async with runtime.db.transaction() as db:
+            return await db.list("runs", order="-started_at", limit=limit, offset=offset, **filters)
+
+    @admin.get("/runs/{run_id}")
+    async def run(run_id: UUID):
+        async with runtime.db.transaction() as db:
+            row = await required(db, "runs", id=run_id)
+            return {**row, "steps": await db.list("step_runs", run_id=run_id, order="node_id")}
+
+    @admin.post("/runs/{run_id}/steps/{node_id}/retry")
+    async def retry_step(run_id: UUID, node_id: str):
+        async with runtime.db.transaction() as db:
+            return await runtime.engine.retry(db, run_id, node_id)
 
     app.include_router(admin)
     return app

@@ -4,7 +4,9 @@ from functools import partial
 import httpx
 import structlog
 
+from integration_platform.application.engine import Engine
 from integration_platform.application.management import Management
+from integration_platform.infrastructure.concurrency import ProcessLimiter
 from integration_platform.infrastructure.db.store import Database
 from integration_platform.infrastructure.expressions import JmesPathEvaluator
 from integration_platform.infrastructure.registry import build_registry
@@ -27,6 +29,8 @@ class Container:
         self.http = httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False)
         self.registry = build_registry()
         self.management = Management(self.registry, self.expressions, self.cipher, self.clock)
+        self.engine = Engine(self.db.transaction, self.registry, self.expressions, self.cipher,
+                             self.clock, ProcessLimiter())
         self.log = structlog.get_logger()
 
     async def close(self):
