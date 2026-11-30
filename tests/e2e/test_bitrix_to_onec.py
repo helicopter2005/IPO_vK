@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -43,7 +44,7 @@ class Systems:
         self.enrichment_route = router.post("https://enrich.example.com/api/company").mock(
             side_effect=self.enrich
         )
-        router.route(url__regex=re.compile(r"^https://onec\.example\.test/odata/")).mock(
+        self.onec_route = router.route(url__regex=re.compile(r"^https://onec\.example\.test/odata/")).mock(
             side_effect=self.onec
         )
 
@@ -156,6 +157,21 @@ async def scenario(system):
     return remote, api, graph, flow_id, version_id, hook
 
 
+@pytest.fixture
+async def parallel_onec_scenario(scenario):
+    remote, api, _, _, _, hook = scenario
+    connections = await api.get("/connections")
+    connection = next(item for item in connections.json() if item["name"] == "onec_main")
+    body = {
+        "name": connection["name"],
+        "type": connection["type"],
+        "config": {**connection["config"], "max_concurrency": 2},
+    }
+    response = await api.put(f"/connections/{connection['id']}", json=body)
+    assert response.status_code == 200, response.text
+    return remote, api, hook
+
+
 async def drain(runtime, *, worker_id="e2e", lease=5):
     for _ in range(30):
         task = await runtime.engine.claim(worker_id, lease)
@@ -185,6 +201,33 @@ async def assert_succeeded(api, run_id):
     run = response.json()
     assert run["status"] == "succeeded", run
     return run
+
+
+async def send_deal_revision(remote, api, hook, *, title, amount):
+    remote.modified += timedelta(seconds=1)
+    remote.deal.update(TITLE=title, OPPORTUNITY=amount, DATE_MODIFY=remote.modified.isoformat())
+    response = await api.post(hook, data=remote.webhook())
+    assert response.status_code == 200, response.text
+    return response.json()["events"][0]["run_id"]
+
+
+async def claim_upsert(runtime, run_id, worker_id):
+    while True:
+        task = await runtime.engine.claim(worker_id, 30)
+        assert task is not None, f"Run {run_id} did not reach upsert_1c"
+        async with runtime.db.transaction() as store:
+            step = await store.find("step_runs", id=task["step_run_id"])
+        assert str(step["run_id"]) == run_id
+        if step["node_id"] == "upsert_1c":
+            return task
+        await runtime.engine.execute(task, runtime.log)
+
+
+async def execute_overlapping_upserts(runtime, first, second, first_request_arrived):
+    async with asyncio.timeout(10), asyncio.TaskGroup() as workers:
+        workers.create_task(runtime.engine.execute(first, runtime.log))
+        await asyncio.wait_for(first_request_arrived.wait(), timeout=5)
+        workers.create_task(runtime.engine.execute(second, runtime.log))
 
 
 async def test_webhook_writes_onec_and_is_deduplicated(scenario):
@@ -262,6 +305,84 @@ async def test_delayed_deal_revision_does_not_overwrite_newer_order(scenario):
     assert set(remote.orders) == {order_id}
     final_order = remote.orders[order_id]
     assert (final_order["Description"], final_order["СуммаДокумента"]) == ("New revision", 200)
+
+
+async def test_concurrent_upserts_create_only_one_order(parallel_onec_scenario):
+    remote, api, hook = parallel_onec_scenario
+    runtime = remote.runtime
+    first_create_arrived = asyncio.Event()
+    second_create_arrived = asyncio.Event()
+    create_requests = 0
+
+    async def hold_first_create(request):
+        nonlocal create_requests
+        if request.method == "POST":
+            create_requests += 1
+            if create_requests == 1:
+                # Leave the fake order absent while the second worker attempts the same upsert.
+                first_create_arrived.set()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(second_create_arrived.wait(), timeout=1)
+            else:
+                second_create_arrived.set()
+        return await remote.onec(request)
+
+    remote.onec_route.mock(side_effect=hold_first_create)
+    first_run = await send_deal_revision(remote, api, hook, title="First revision", amount=100)
+    first = await claim_upsert(runtime, first_run, "first-create")
+    second_run = await send_deal_revision(remote, api, hook, title="Second revision", amount=200)
+    second = await claim_upsert(runtime, second_run, "second-create")
+
+    await execute_overlapping_upserts(runtime, first, second, first_create_arrived)
+
+    await assert_succeeded(api, first_run)
+    await assert_succeeded(api, second_run)
+    assert create_requests == len(remote.orders) == 1
+    async with runtime.db.transaction() as store:
+        links = await store.list("entity_links", source_entity_id="7")
+    assert [link["target_entity_id"] for link in links] == list(remote.orders)
+
+
+async def test_in_flight_update_does_not_overwrite_newer_revision(parallel_onec_scenario):
+    remote, api, hook = parallel_onec_scenario
+    runtime = remote.runtime
+    initial_run = await send_deal_revision(remote, api, hook, title="Initial revision", amount=50)
+    await drain(runtime)
+    await assert_succeeded(api, initial_run)
+    assert len(remote.orders) == 1
+    order_id = next(iter(remote.orders))
+    older_patch_arrived = asyncio.Event()
+    newer_patch_applied = asyncio.Event()
+
+    async def hold_older_patch(request):
+        if request.method != "PATCH":
+            return await remote.onec(request)
+        title = json.loads(request.content)["Description"]
+        if title == "Older revision":
+            # With no lock, the newer PATCH can take effect before this one.
+            older_patch_arrived.set()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(newer_patch_applied.wait(), timeout=1)
+        response = await remote.onec(request)
+        if title == "Newer revision":
+            newer_patch_applied.set()
+        return response
+
+    remote.onec_route.mock(side_effect=hold_older_patch)
+    older_run = await send_deal_revision(remote, api, hook, title="Older revision", amount=100)
+    older = await claim_upsert(runtime, older_run, "older-update")
+    newer_run = await send_deal_revision(remote, api, hook, title="Newer revision", amount=200)
+    newer = await claim_upsert(runtime, newer_run, "newer-update")
+
+    await execute_overlapping_upserts(runtime, older, newer, older_patch_arrived)
+
+    await assert_succeeded(api, older_run)
+    await assert_succeeded(api, newer_run)
+    assert newer_patch_applied.is_set()
+    assert remote.creates == 1
+    assert set(remote.orders) == {order_id}
+    order = remote.orders[order_id]
+    assert (order["Description"], order["СуммаДокумента"]) == ("Newer revision", 200)
 
 
 async def test_poll_rolls_back_inbox_and_cursor_together(scenario, monkeypatch):
