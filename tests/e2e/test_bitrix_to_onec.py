@@ -33,16 +33,22 @@ class Systems:
         self.reject = False
         self.hold_response = False
         self.created = asyncio.Event()
-        router.post(BITRIX_URL + "crm.deal.get").mock(return_value=httpx.Response(200, json={
-            "result": {"ID": "7", "TITLE": "  Demo order  ", "OPPORTUNITY": 100.0,
-                       "STAGE_ID": "NEW", "UF_CRM_INN": "123"},
-        }))
+        self.deal = {
+            "ID": "7", "TITLE": "  Demo order  ", "OPPORTUNITY": 100.0,
+            "STAGE_ID": "NEW", "UF_CRM_INN": "123",
+        }
+        router.post(BITRIX_URL + "crm.deal.get").mock(side_effect=self.get_deal)
         router.post(BITRIX_URL + "crm.deal.list").mock(side_effect=self.list_deals)
         router.post(BITRIX_URL + "crm.deal.update").mock(side_effect=self.update_deal)
-        router.post("https://enrich.example.com/api/company").mock(side_effect=self.enrich)
+        self.enrichment_route = router.post("https://enrich.example.com/api/company").mock(
+            side_effect=self.enrich
+        )
         router.route(url__regex=re.compile(r"^https://onec\.example\.test/odata/")).mock(
             side_effect=self.onec
         )
+
+    def get_deal(self, _):
+        return httpx.Response(200, json={"result": self.deal})
 
     def list_deals(self, request):
         params = json.loads(request.content)
@@ -150,9 +156,9 @@ async def scenario(system):
     return remote, api, graph, flow_id, version_id, hook
 
 
-async def drain(runtime):
+async def drain(runtime, *, worker_id="e2e", lease=5):
     for _ in range(30):
-        task = await runtime.engine.claim("e2e", 5)
+        task = await runtime.engine.claim(worker_id, lease)
         if task is None:
             async with runtime.db.transaction() as store:
                 ready = await store.find("tasks", status="ready")
@@ -207,6 +213,55 @@ async def test_poll_and_webhook_share_revision(scenario):
     await assert_succeeded(api, runs[0]["id"])
     bindings = (await api.get(f"/flows/{flow_id}/triggers")).json()
     assert next(binding for binding in bindings if binding["kind"] == "poll")["cursor"]
+
+
+async def test_delayed_deal_revision_does_not_overwrite_newer_order(scenario):
+    remote, api, _, _, _, hook = scenario
+    runtime = remote.runtime
+    old_at_enrichment = asyncio.Event()
+    release_old = asyncio.Event()
+
+    async def delay_old_enrichment(request):
+        if json.loads(request.content)["inn"] == "123":
+            old_at_enrichment.set()
+            await release_old.wait()
+        return remote.enrich(request)
+
+    remote.enrichment_route.mock(side_effect=delay_old_enrichment)
+    remote.deal.update(TITLE="Old revision", OPPORTUNITY=100, DATE_MODIFY=remote.modified.isoformat())
+    old_response = await api.post(hook, data=remote.webhook())
+    assert old_response.status_code == 200, old_response.text
+    old_run_id = old_response.json()["events"][0]["run_id"]
+    old_worker = asyncio.create_task(drain(runtime, worker_id="old-revision", lease=30))
+
+    try:
+        await asyncio.wait_for(old_at_enrichment.wait(), timeout=5)
+        assert not remote.orders
+
+        remote.modified += timedelta(seconds=1)
+        remote.deal.update(
+            TITLE="New revision", OPPORTUNITY=200, UF_CRM_INN="456",
+            DATE_MODIFY=remote.modified.isoformat(),
+        )
+        new_response = await api.post(hook, data=remote.webhook())
+        assert new_response.status_code == 200, new_response.text
+        new_run_id = new_response.json()["events"][0]["run_id"]
+        assert new_run_id != old_run_id
+        await drain(runtime, worker_id="new-revision")
+        await assert_succeeded(api, new_run_id)
+        assert len(remote.orders) == 1
+        order_id, order = next(iter(remote.orders.items()))
+        assert (order["Description"], order["СуммаДокумента"]) == ("New revision", 200)
+    finally:
+        release_old.set()
+        await old_worker
+
+    old_run = await assert_succeeded(api, old_run_id)
+    old_mapping = next(step["output"] for step in old_run["steps"] if step["node_id"] == "map_order")
+    assert (old_mapping["Description"], old_mapping["СуммаДокумента"]) == ("Old revision", 100)
+    assert set(remote.orders) == {order_id}
+    final_order = remote.orders[order_id]
+    assert (final_order["Description"], final_order["СуммаДокумента"]) == ("New revision", 200)
 
 
 async def test_poll_rolls_back_inbox_and_cursor_together(scenario, monkeypatch):
