@@ -34,3 +34,31 @@ def test_join_waits_and_matches_port():
     assert next_status(edges, {"a": S.OK}, {"a": "true"}) is None
     assert next_status(edges, {"a": S.OK, "b": S.SKIPPED}, {"a": "true"}) == S.PENDING
     assert next_status(edges, {"a": S.OK, "b": S.STOPPED}, {"a": "false"}) == S.SKIPPED
+
+
+def test_parallel_branches_build_a_valid_execution_order():
+    flow = FlowDefinition.model_validate({
+        "name": "Parallel branches",
+        "nodes": [
+            {"id": "join", "type": "action"},
+            {"id": "second", "type": "action"},
+            {"id": "start", "type": "trigger"},
+            {"id": "first", "type": "action"},
+        ],
+        "edges": [
+            {"id": "e1", "source": "second", "target": "join"},
+            {"id": "e2", "source": "start", "target": "first"},
+            {"id": "e3", "source": "first", "target": "join"},
+            {"id": "e4", "source": "start", "target": "second"},
+        ],
+    })
+
+    plan, issues = validate_graph(flow, describe, lambda *_: [])
+
+    assert issues == []
+    assert plan is not None
+    assert plan.order[0] == "start"
+    assert set(plan.order[1:-1]) == {"first", "second"}
+    assert plan.order[-1] == "join"
+    assert {edge.source for edge in plan.incoming["join"]} == {"first", "second"}
+    assert set(plan.ancestors["join"]) == {"start", "first", "second"}
