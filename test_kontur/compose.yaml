@@ -85,16 +85,30 @@ services:
       - "127.0.0.1:18082:8080"
     volumes:
       - ./onec/mappings:/home/wiremock/mappings:ro
-  artillery:
-    profiles: ["tools"]
-    image: artilleryio/artillery:2.0.31
+  locust:
+    image: integration-platform:loadtest-locust
+    build:
+      context: ./locust
+    command: ["-f", "/mnt/locust/locustfile.py", "--host", "http://api:8000"]
     environment:
-      ARTILLERY_DISABLE_TELEMETRY: "true"
       LOAD_HOOK_PATH: ${LOAD_HOOK_PATH:-}
       LOAD_APPLICATION_TOKEN: ${LOAD_APPLICATION_TOKEN:?Configure test_kontur/.env}
+      LOAD_DATABASE_URL: ${DATABASE_URL:?Configure test_kontur/.env}
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_started
+    ports:
+      - "127.0.0.1:18083:8089"
     volumes:
-      - ./load.yaml:/scenarios/load.yaml:ro
+      - ./locust/locustfile.py:/mnt/locust/locustfile.py:ro
       - ./results:/results
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8089/', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
 volumes:
   postgres_data:

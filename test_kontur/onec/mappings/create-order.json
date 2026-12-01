@@ -40,6 +40,15 @@
           "body": "{{{request.body}}}"
         }
       }
+    },
+    {
+      "name": "recordState",
+      "parameters": {
+        "context": "created:{{jsonPath request.body '$.SourceDealId'}}:{{jsonPath response.body '$.Ref_Key'}}",
+        "state": {
+          "ref": "{{jsonPath response.body '$.Ref_Key'}}"
+        }
+      }
     }
   ]
 }
