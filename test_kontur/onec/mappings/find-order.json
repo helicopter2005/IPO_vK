@@ -1,0 +1,18 @@
+{
+  "request": {
+    "method": "GET",
+    "urlPath": "/odata/Orders",
+    "queryParameters": {
+      "$filter": {
+        "matches": "IntegrationKey eq '[a-f0-9]{64}'"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{{#with (state context=(regexExtract (lookup request.query '$filter') '[0-9a-f]{64}') property='ref')}}{\"value\":[{\"Ref_Key\":\"{{this}}\"}]}{{else}}{\"value\":[]}{{/with}}"
+  }
+}

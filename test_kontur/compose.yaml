@@ -1,0 +1,100 @@
+name: ipo-vk-loadtest
+
+x-platform: &platform
+  image: integration-platform:loadtest-local
+  build:
+    context: ..
+  environment:
+    DATABASE_URL: ${DATABASE_URL:?Configure test_kontur/.env}
+    FERNET_KEY: ${FERNET_KEY:?Configure test_kontur/.env}
+    API_KEY: ${API_KEY:?Configure test_kontur/.env}
+    LOG_LEVEL: WARNING
+
+x-wiremock: &wiremock
+  command: ["--global-response-templating", "--max-request-journal-entries", "20000"]
+  healthcheck:
+    test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/__admin/health"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: loadtest
+      POSTGRES_USER: loadtest
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure test_kontur/.env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "loadtest", "-d", "loadtest"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  migrate:
+    <<: *platform
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  api:
+    <<: *platform
+    command: ["api"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:18080:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  worker:
+    <<: *platform
+    command: ["worker", "--concurrency", "${LOAD_WORKER_CONCURRENCY:-8}"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      bitrix:
+        condition: service_healthy
+      onec:
+        condition: service_healthy
+  scheduler:
+    <<: *platform
+    command: ["scheduler"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  bitrix:
+    <<: *wiremock
+    image: wiremock/wiremock:3.13.2
+    ports:
+      - "127.0.0.1:18081:8080"
+    volumes:
+      - ./bitrix/mappings:/home/wiremock/mappings:ro
+  onec:
+    <<: *wiremock
+    build:
+      context: ./onec
+    image: integration-platform:loadtest-onec
+    environment:
+      WIREMOCK_STATE_EXTENSION_CONTEXT_EXPIRATION_SEC: "172800"
+    ports:
+      - "127.0.0.1:18082:8080"
+    volumes:
+      - ./onec/mappings:/home/wiremock/mappings:ro
+  artillery:
+    profiles: ["tools"]
+    image: artilleryio/artillery:2.0.31
+    environment:
+      ARTILLERY_DISABLE_TELEMETRY: "true"
+      LOAD_HOOK_PATH: ${LOAD_HOOK_PATH:-}
+      LOAD_APPLICATION_TOKEN: ${LOAD_APPLICATION_TOKEN:?Configure test_kontur/.env}
+    volumes:
+      - ./load.yaml:/scenarios/load.yaml:ro
+      - ./results:/results
+
+volumes:
+  postgres_data:

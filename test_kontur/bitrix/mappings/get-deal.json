@@ -1,0 +1,21 @@
+{
+  "request": {
+    "method": "POST",
+    "urlPath": "/rest/load/crm.deal.get"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "result": {
+        "ID": "{{jsonPath request.body '$.ID'}}",
+        "TITLE": "Deal {{jsonPath request.body '$.ID'}}",
+        "OPPORTUNITY": 100,
+        "STAGE_ID": "NEW",
+        "UF_CRM_INN": "7701000000"
+      }
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "request": {
+    "method": "PATCH",
+    "urlPathPattern": "/odata/Orders\\(guid(?:'|%27)[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:'|%27)\\)",
+    "customMatcher": {
+      "name": "state-matcher",
+      "parameters": {
+        "hasContext": "order-{{regexExtract request.path '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'}}"
+      }
+    }
+  },
+  "response": {
+    "status": 204
+  },
+  "serveEventListeners": [
+    {
+      "name": "recordState",
+      "parameters": {
+        "context": "order-{{regexExtract request.path '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'}}",
+        "state": {
+          "ref": "{{regexExtract request.path '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'}}",
+          "deal": "{{jsonPath request.body '$.SourceDealId'}}",
+          "body": "{{{request.body}}}"
+        }
+      }
+    }
+  ]
+}

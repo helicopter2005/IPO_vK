@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "name": "loadtest-bitrix-to-onec",
+  "nodes": [
+    {
+      "id": "webhook",
+      "type": "bitrix24.webhook",
+      "config": {
+        "connection": "load_bitrix",
+        "events": [
+          "ONCRMDEALUPDATE"
+        ]
+      }
+    },
+    {
+      "id": "get_deal",
+      "type": "bitrix24.get_entity",
+      "config": {
+        "connection": "load_bitrix",
+        "entity": "deal",
+        "id": "=trigger.entity_id"
+      }
+    },
+    {
+      "id": "enrich",
+      "type": "http.request",
+      "config": {
+        "method": "POST",
+        "url": "http://bitrix:8080/enrichment",
+        "body": {
+          "inn": "=nodes.get_deal.UF_CRM_INN"
+        },
+        "timeout_seconds": 10
+      }
+    },
+    {
+      "id": "map_order",
+      "type": "transform.map",
+      "config": {
+        "mapping": {
+          "Description": "=nodes.get_deal.TITLE",
+          "Amount": "=nodes.get_deal.OPPORTUNITY",
+          "INN": "=nodes.enrich.body.inn",
+          "SourceDealId": "=trigger.entity_id"
+        }
+      }
+    },
+    {
+      "id": "upsert_1c",
+      "type": "onec.upsert",
+      "config": {
+        "connection": "load_onec",
+        "entity_set": "Orders",
+        "link": {
+          "source_connection": "load_bitrix",
+          "source_entity_type": "deal",
+          "source_entity_id": "=trigger.entity_id"
+        },
+        "data": "=nodes.map_order"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "webhook",
+      "target": "get_deal"
+    },
+    {
+      "id": "e2",
+      "source": "get_deal",
+      "target": "enrich"
+    },
+    {
+      "id": "e3",
+      "source": "enrich",
+      "target": "map_order"
+    },
+    {
+      "id": "e4",
+      "source": "map_order",
+      "target": "upsert_1c"
+    }
+  ]
+}

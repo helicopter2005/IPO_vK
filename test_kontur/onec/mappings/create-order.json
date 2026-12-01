@@ -1,0 +1,45 @@
+{
+  "request": {
+    "method": "POST",
+    "urlPath": "/odata/Orders",
+    "bodyPatterns": [
+      {
+        "matchesJsonPath": {
+          "expression": "$.IntegrationKey",
+          "matches": "[0-9a-f]{64}"
+        }
+      }
+    ]
+  },
+  "response": {
+    "status": 201,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "Ref_Key": "{{randomValue type='UUID'}}"
+    }
+  },
+  "serveEventListeners": [
+    {
+      "name": "recordState",
+      "parameters": {
+        "context": "{{jsonPath request.body '$.IntegrationKey'}}",
+        "state": {
+          "ref": "{{jsonPath response.body '$.Ref_Key'}}"
+        }
+      }
+    },
+    {
+      "name": "recordState",
+      "parameters": {
+        "context": "order-{{jsonPath response.body '$.Ref_Key'}}",
+        "state": {
+          "ref": "{{jsonPath response.body '$.Ref_Key'}}",
+          "deal": "{{jsonPath request.body '$.SourceDealId'}}",
+          "body": "{{{request.body}}}"
+        }
+      }
+    }
+  ]
+}
