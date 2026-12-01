@@ -18,6 +18,15 @@ from gevent.pool import Pool
 from locust import FastHttpUser, LoadTestShape, events, task
 from locust.exception import StopUser
 from psycopg.rows import dict_row
+from ramp_metrics import (
+    RAMP_LIMIT_SECONDS,
+    RAMP_LOAD_SECONDS,
+    RAMP_MAX_RATE,
+    RAMP_OFFSETS,
+    RAMP_RECONCILE_AT,
+    RampMetrics,
+    register_ramp_routes,
+)
 
 LOG = logging.getLogger(__name__)
 HTTP_SAMPLE = "Webhook accepted"
@@ -28,7 +37,7 @@ STRESS_RATES = (50, 75, 100, 150, 200)
 RESULTS_DIR = Path("/results")
 
 RUN_QUERY = """
-SELECT i.payload->>'entity_id' AS event_id, r.id AS run_id, r.status, l.target_entity_id,
+SELECT i.payload->>'entity_id' AS event_id, r.id AS run_id, r.status, l.target_entity_id, r.finished_at,
        (1000 * extract(epoch FROM (r.finished_at - i.received_at)))::float8 AS latency_ms
 FROM inbox_messages i
 LEFT JOIN runs r ON r.id = i.run_id
@@ -49,10 +58,11 @@ class LoadRun:
     acknowledged: dict[str, str] = field(default_factory=dict)
     http_statuses: Counter[int] = field(default_factory=Counter)
     sending_seconds: float = 0
+    ramp: RampMetrics | None = None
 
     @property
     def planned(self) -> int:
-        return self.rate * self.duration
+        return len(RAMP_OFFSETS) if self.ramp is not None else self.rate * self.duration
 
     def event_ids(self):
         for index in range(self.planned):
@@ -63,9 +73,9 @@ class LoadRun:
 def add_load_options(parser):
     parser.add_argument(
         "--load-profile",
-        choices=["fixed", "stress"],
+        choices=["fixed", "stress", "ramp"],
         default="fixed",
-        help="Fixed rate or increasing stress-test stages",
+        help="Fixed rate, stress stages or a two-minute ramp to 100 events/s",
     )
     parser.add_argument(
         "--event-rate",
@@ -75,6 +85,11 @@ def add_load_options(parser):
     )
     parser.add_argument("--load-seconds", type=int, default=60, help="Seconds of webhook traffic")
     parser.add_argument("--drain-seconds", type=int, default=120, help="Seconds to wait for orders")
+
+
+@events.init.add_listener
+def init_ramp_dashboard(environment, **_kwargs):
+    register_ramp_routes(environment, RESULTS_DIR)
 
 
 @events.test_start.add_listener
@@ -89,10 +104,14 @@ class SingleDispatcher(LoadTestShape):
         return None if getattr(self.runner.environment, "e2e_finished", False) else (1, 1)
 
 
-def collect_runs(run: LoadRun):
+def connect_load_db():
     dsn = os.environ["LOAD_DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://", 1)
+    return psycopg.connect(dsn, autocommit=True, connect_timeout=5, row_factory=dict_row)
+
+
+def collect_runs(run: LoadRun):
     deadline = time.monotonic() + run.drain_timeout
-    with psycopg.connect(dsn, autocommit=True, connect_timeout=5, row_factory=dict_row) as conn:
+    with connect_load_db() as conn:
         while True:
             rows = {row["event_id"]: row for row in conn.execute(RUN_QUERY, (run.prefix + "%",))}
             terminal = {event_id for event_id, row in rows.items() if row["status"] in TERMINAL}
@@ -101,6 +120,14 @@ def collect_runs(run: LoadRun):
             ) or time.monotonic() >= deadline:
                 return rows
             gevent.sleep(1)
+
+
+def watch_ramp_completions(run: LoadRun, metrics: RampMetrics):
+    with connect_load_db() as conn:
+        while True:
+            rows = conn.execute(RUN_QUERY + " AND r.status = 'succeeded'", (run.prefix + "%",))
+            metrics.record_completions(rows)
+            gevent.sleep(2)
 
 
 def collect_orders(run: LoadRun):
@@ -118,6 +145,8 @@ def collect_orders(run: LoadRun):
 
 def event_failure(run: LoadRun, event_id, row, orders):
     if event_id not in run.sent:
+        if run.ramp is not None:
+            return "Dispatcher did not send the scheduled webhook"
         return "Dispatcher reached its in-flight request limit"
     if event_id not in run.acknowledged:
         return "Webhook was not acknowledged"
@@ -142,6 +171,11 @@ class EndToEndWebhook(FastHttpUser):
     network_timeout = 10
 
     def submit(self, run, path, token, event_id, sample_suffix):
+        ramp = run.ramp
+        if ramp is not None:
+            elapsed = time.monotonic() - ramp.started
+            if not ramp.record_send(elapsed):
+                return
         stamp = datetime.now(UTC)
         payload = {
             "event": "ONCRMDEALUPDATE",
@@ -152,6 +186,8 @@ class EndToEndWebhook(FastHttpUser):
         run.sent.add(event_id)
         with self.rest("POST", path, name=HTTP_SAMPLE + sample_suffix, json=payload) as response:
             run.http_statuses[response.status_code] += 1
+            if ramp is not None:
+                ramp.record_http(elapsed, response.request_meta["response_time"])
             if response.status_code != 200 or not isinstance(response.js, dict):
                 return
             accepted = response.js.get("events", [])
@@ -170,10 +206,13 @@ class EndToEndWebhook(FastHttpUser):
             raise ValueError("Set LOAD_HOOK_PATH to the published webhook URL")
         token = os.environ["LOAD_APPLICATION_TOKEN"]
         pool = Pool(self.concurrency)
-        start = time.monotonic()
+        start = run.ramp.started if run.ramp is not None else time.monotonic()
+        offsets = (
+            RAMP_OFFSETS if run.ramp is not None else (i / run.rate for i in range(run.planned))
+        )
         try:
-            for index, event_id in enumerate(run.event_ids()):
-                gevent.sleep(max(0, start + index / run.rate - time.monotonic()))
+            for offset, event_id in zip(offsets, run.event_ids(), strict=True):
+                gevent.sleep(max(0, start + offset - time.monotonic()))
                 if not pool.full():
                     pool.spawn(self.submit, run, path, token, event_id, sample_suffix)
             gevent.sleep(max(0, start + run.duration - time.monotonic()))
@@ -182,8 +221,9 @@ class EndToEndWebhook(FastHttpUser):
         finally:
             pool.kill()
 
-    def reconcile(self, run, sample_suffix):
-        rows = collect_runs(run)
+    def reconcile(self, run, sample_suffix, rows=None):
+        if rows is None:
+            rows = collect_runs(run)
         orders = collect_orders(run)
         failures = Counter()
         latencies = []
@@ -195,14 +235,15 @@ class EndToEndWebhook(FastHttpUser):
                 failures[failure] += 1
             else:
                 latencies.append(latency)
-            self.environment.events.request.fire(
-                request_type="E2E",
-                name=E2E_SAMPLE + sample_suffix,
-                response_time=latency,
-                response_length=0,
-                exception=AssertionError(failure) if failure else None,
-                context={},
-            )
+            if run.ramp is None:
+                self.environment.events.request.fire(
+                    request_type="E2E",
+                    name=E2E_SAMPLE + sample_suffix,
+                    response_time=latency,
+                    response_length=0,
+                    exception=AssertionError(failure) if failure else None,
+                    context={},
+                )
         latencies.sort()
         return {
             "inbox": len(rows),
@@ -241,6 +282,42 @@ class EndToEndWebhook(FastHttpUser):
         LOG.info("Run report: %s (%s verified of %s)", output, results["verified"], run.planned)
         return {"report": output.name, "repeat": repeat, **report}
 
+    def run_ramp(self):
+        metrics = RampMetrics()
+        self.environment.ramp_metrics = metrics
+        run = LoadRun(RAMP_MAX_RATE, RAMP_LOAD_SECONDS, 0, ramp=metrics)
+        observer = gevent.spawn(watch_ramp_completions, run, metrics)
+        try:
+            # Allow the Locust shape one final tick within the two-minute budget.
+            with gevent.Timeout(RAMP_LIMIT_SECONDS - 1, TimeoutError("Ramp time limit reached")):
+                self.send_events(run, " [ramp]")
+                gevent.sleep(max(0, metrics.started + RAMP_RECONCILE_AT - time.monotonic()))
+                observer.kill()
+                rows = collect_runs(run)
+                metrics.record_completions(rows.values())
+                metrics.summary = self.reconcile(run, " [ramp]", rows=rows)
+            metrics.status = "finished"
+        except Exception:
+            metrics.status = "error"
+            raise
+        finally:
+            observer.kill()
+            if metrics.status == "running":
+                metrics.status = "interrupted"
+            metrics.elapsed = time.monotonic() - metrics.started
+            metrics.summary = {
+                "planned": run.planned,
+                "sent": len(run.sent),
+                "acknowledged": len(run.acknowledged),
+                "http_statuses": dict(run.http_statuses),
+                **(metrics.summary or {}),
+            }
+            output = (
+                RESULTS_DIR / f"locust-ramp-{run.prefix.removeprefix('locust-').rstrip('-')}.json"
+            )
+            output.write_text(json.dumps(metrics.snapshot(), indent=2) + "\n", encoding="utf-8")
+            LOG.info("Ramp report: %s (%s)", output, metrics.status)
+
     def run_stress(self):
         stages = []
         summary = {"stop_reason": "interrupted", "first_issue_rate": None, "stages": stages}
@@ -271,9 +348,11 @@ class EndToEndWebhook(FastHttpUser):
     def run_profile(self):
         options = self.environment.parsed_options
         try:
-            if int(options.load_seconds) <= 0 or int(options.drain_seconds) <= 0:
+            if options.load_profile == "ramp":
+                self.run_ramp()
+            elif int(options.load_seconds) <= 0 or int(options.drain_seconds) <= 0:
                 raise ValueError("Load and drain durations must be positive")
-            if options.load_profile == "stress":
+            elif options.load_profile == "stress":
                 self.run_stress()
             else:
                 self.run_stage(int(options.event_rate))

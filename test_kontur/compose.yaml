@@ -102,7 +102,7 @@ services:
     ports:
       - "127.0.0.1:18083:8089"
     volumes:
-      - ./locust/locustfile.py:/mnt/locust/locustfile.py:ro
+      - ./locust:/mnt/locust:ro
       - ./results:/results
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8089/', timeout=2).close()"]

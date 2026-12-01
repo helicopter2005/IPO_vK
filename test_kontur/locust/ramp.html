@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Плавный разгон Locust</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f3f6f7; color: #172632; font: 16px system-ui, sans-serif; }
+    main { max-width: 1010px; margin: auto; padding: 26px 18px; }
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    h1 { margin: 0; font-size: clamp(24px, 5vw, 34px); }
+    a { color: #164db0; }
+    p { margin: 8px 0 16px; }
+    article { background: white; border: 1px solid #dce5eb; border-radius: 10px; padding: 12px 14px; margin: 12px 0; }
+    h2 { margin: 0; font-size: 16px; }
+    canvas { display: block; width: 100%; height: 145px; }
+    output { display: block; min-height: 1.3em; font-size: 13px; font-variant-numeric: tabular-nums; color: #46596a; }
+    .caption { font-size: 13px; color: #46596a; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Плавный разгон Locust</h1>
+    <a href="/">Вернуться в Locust</a>
+  </header>
+  <p id="status" role="status">Загрузка результатов…</p>
+  <article>
+    <h2>Отправка вебхуков, событий/с</h2>
+    <canvas id="rate" role="img" aria-label="Фактическая скорость отправки вебхуков"></canvas>
+    <output id="rate-value"></output>
+  </article>
+  <article>
+    <h2>Ответ API, p95 в мс</h2>
+    <canvas id="api" role="img" aria-label="Задержка ответа на вебхук"></canvas>
+    <output id="api-value"></output>
+  </article>
+  <article>
+    <h2>От события до заказа в 1С, p95 в секундах</h2>
+    <canvas id="e2e" role="img" aria-label="Сквозная задержка по завершённым запускам"></canvas>
+    <output id="e2e-value"></output>
+  </article>
+  <p class="caption">Точки рассчитаны за каждые 5 секунд. Сквозная задержка относится ко времени завершения запуска. Пунктир показывает окончание подачи нагрузки.</p>
+</main>
+<script>
+  const charts = [
+    { id: 'rate', field: 'sent_rps', color: '#1556c0', unit: 'событий/с', fixedTop: 100 },
+    { id: 'api', field: 'api_p95_ms', color: '#087a6a', unit: 'мс' },
+    { id: 'e2e', field: 'e2e_p95_ms', color: '#7d42a7', unit: 'с', divisor: 1000 },
+  ];
+  const number = new Intl.NumberFormat('ru', { maximumFractionDigits: 2 });
+  let data = { status: 'idle', points: [], limit_seconds: 120, load_seconds: 90 };
+
+  function draw(chart) {
+    const canvas = document.getElementById(chart.id);
+    const { width, height } = canvas.getBoundingClientRect();
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale, scale);
+
+    const left = 54;
+    const top = 14;
+    const plotWidth = width - left - 12;
+    const plotHeight = height - top - 26;
+    const bottom = top + plotHeight;
+    const x = seconds => left + seconds / data.limit_seconds * plotWidth;
+    const points = data.points.map(point => ({
+      time: point.seconds,
+      value: point[chart.field] === null ? null : point[chart.field] / (chart.divisor || 1),
+      count: point.e2e_samples,
+    }));
+    const maximum = Math.max(1, ...points.map(point => point.value ?? 0));
+    const tickSize = 10 ** Math.floor(Math.log10(maximum / 4));
+    const ceiling = chart.fixedTop ?? Math.ceil(maximum / (4 * tickSize)) * 4 * tickSize;
+    const y = value => bottom - value / ceiling * plotHeight;
+
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillStyle = '#46596a';
+    ctx.strokeStyle = '#dce5eb';
+    ctx.textAlign = 'right';
+    for (let tick = 0; tick <= 4; tick++) {
+      const value = tick * ceiling / 4;
+      ctx.beginPath();
+      ctx.moveTo(left, y(value));
+      ctx.lineTo(width - 12, y(value));
+      ctx.stroke();
+      ctx.fillText(number.format(value), left - 7, y(value) + 4);
+    }
+    ctx.textAlign = 'center';
+    for (let time = 0; time <= data.limit_seconds; time += 30) {
+      ctx.fillText(String(time), x(time), height - 7);
+    }
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = '#7f8e98';
+    ctx.beginPath();
+    ctx.moveTo(x(data.load_seconds), top);
+    ctx.lineTo(x(data.load_seconds), bottom);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = chart.color;
+    ctx.fillStyle = chart.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let connected = false;
+    for (const point of points) {
+      if (point.value === null) {
+        connected = false;
+        continue;
+      }
+      if (connected) ctx.lineTo(x(point.time), y(point.value));
+      else ctx.moveTo(x(point.time), y(point.value));
+      connected = true;
+    }
+    ctx.stroke();
+    for (const point of points) {
+      if (point.value === null) continue;
+      ctx.beginPath();
+      ctx.arc(x(point.time), y(point.value), 2.5, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+    const output = document.getElementById(`${chart.id}-value`);
+    function show(point) {
+      if (!point) { output.textContent = ''; return; }
+      const value = point.value === null ? 'нет замеров' : `${number.format(point.value)} ${chart.unit}`;
+      const count = chart.id === 'e2e' && point.value !== null ? ` · завершено ${point.count}` : '';
+      output.textContent = `${point.time} с от старта · ${value}${count}`;
+    }
+    show(points.at(-1));
+    canvas.onpointermove = event => {
+      const point = points.reduce((nearest, point) =>
+        !nearest || Math.abs(x(point.time) - event.offsetX) < Math.abs(x(nearest.time) - event.offsetX)
+          ? point : nearest, null);
+      show(point);
+    };
+    canvas.onpointerleave = () => show(points.at(-1));
+  }
+
+  function render() {
+    const status = document.getElementById('status');
+    const labels = { running: 'Тест выполняется', finished: 'Тест завершён', error: 'Ошибка прогона', interrupted: 'Прогон остановлен' };
+    if (data.status === 'idle') {
+      status.textContent = 'Для запуска выбери Load Profile → ramp в Locust.';
+    } else {
+      const summary = data.summary;
+      const result = summary?.verified === undefined ? '' :
+        ` · подтверждено ${number.format(summary.verified)} из ${number.format(summary.acknowledged)} принятых · в ожидании ${number.format(summary.pending_after_drain)}`;
+      status.textContent = `${labels[data.status]} · ${number.format(data.elapsed_seconds)} с${result}`;
+    }
+    charts.forEach(draw);
+  }
+
+  async function refresh() {
+    try {
+      const response = await fetch('/ramp/data', { cache: 'no-store' });
+      if (!response.ok) throw new Error('Locust temporarily unavailable');
+      data = { ...data, ...await response.json() };
+      render();
+    } catch {
+      document.getElementById('status').textContent = 'Связь с Locust прервана. Повторяем подключение…';
+    } finally {
+      window.setTimeout(refresh, 2000);
+    }
+  }
+
+  window.addEventListener('resize', render);
+  refresh();
+</script>
+</body>
+</html>
