@@ -78,7 +78,9 @@ def add_load_options(parser):
 
 
 @events.test_start.add_listener
-def start_run(environment, **_kwargs):
+@events.test_stop.add_listener
+def reset_dispatcher(environment, **_kwargs):
+    # The next shape tick runs before its test_start event.
     environment.e2e_finished = False
 
 
