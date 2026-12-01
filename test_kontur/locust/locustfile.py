@@ -24,6 +24,8 @@ HTTP_SAMPLE = "Webhook accepted"
 E2E_SAMPLE = "Event to order in 1C"
 ONEC_STATES = "http://onec:8080/__admin/state-extension/contexts"
 TERMINAL = {"succeeded", "failed"}
+STRESS_RATES = (50, 75, 100, 150, 200)
+RESULTS_DIR = Path("/results")
 
 RUN_QUERY = """
 SELECT i.payload->>'entity_id' AS event_id, r.id AS run_id, r.status, l.target_entity_id,
@@ -45,7 +47,7 @@ class LoadRun:
     prefix: str = field(default_factory=lambda: f"locust-{uuid4().hex}-")
     sent: set[str] = field(default_factory=set)
     acknowledged: dict[str, str] = field(default_factory=dict)
-    finished: bool = False
+    http_statuses: Counter[int] = field(default_factory=Counter)
     sending_seconds: float = 0
 
     @property
@@ -60,10 +62,16 @@ class LoadRun:
 @events.init_command_line_parser.add_listener
 def add_load_options(parser):
     parser.add_argument(
+        "--load-profile",
+        choices=["fixed", "stress"],
+        default="fixed",
+        help="Fixed rate or increasing stress-test stages",
+    )
+    parser.add_argument(
         "--event-rate",
         choices=["5", "10", "20", "50"],
         default="5",
-        help="Events per second",
+        help="Events per second in the fixed profile",
     )
     parser.add_argument("--load-seconds", type=int, default=60, help="Seconds of webhook traffic")
     parser.add_argument("--drain-seconds", type=int, default=120, help="Seconds to wait for orders")
@@ -71,21 +79,12 @@ def add_load_options(parser):
 
 @events.test_start.add_listener
 def start_run(environment, **_kwargs):
-    options = environment.parsed_options
-    environment.e2e_run = LoadRun(
-        int(options.event_rate), int(options.load_seconds), int(options.drain_seconds)
-    )
-
-
-@events.test_stop.add_listener
-def clear_run(environment, **_kwargs):
-    environment.e2e_run = None
+    environment.e2e_finished = False
 
 
 class SingleDispatcher(LoadTestShape):
     def tick(self):
-        run = getattr(self.runner.environment, "e2e_run", None)
-        return None if run and run.finished else (1, 1)
+        return None if getattr(self.runner.environment, "e2e_finished", False) else (1, 1)
 
 
 def collect_runs(run: LoadRun):
@@ -95,9 +94,8 @@ def collect_runs(run: LoadRun):
         while True:
             rows = {row["event_id"]: row for row in conn.execute(RUN_QUERY, (run.prefix + "%",))}
             terminal = {event_id for event_id, row in rows.items() if row["status"] in TERMINAL}
-            running = any(row["status"] == "running" for row in rows.values())
             if (
-                run.acknowledged.keys() <= terminal and not running
+                (rows.keys() | run.acknowledged.keys()) <= terminal
             ) or time.monotonic() >= deadline:
                 return rows
             gevent.sleep(1)
@@ -141,7 +139,7 @@ class EndToEndWebhook(FastHttpUser):
     connection_timeout = 5
     network_timeout = 10
 
-    def submit(self, run, path, token, event_id):
+    def submit(self, run, path, token, event_id, sample_suffix):
         stamp = datetime.now(UTC)
         payload = {
             "event": "ONCRMDEALUPDATE",
@@ -150,7 +148,8 @@ class EndToEndWebhook(FastHttpUser):
             "auth": {"application_token": token},
         }
         run.sent.add(event_id)
-        with self.rest("POST", path, name=HTTP_SAMPLE, json=payload) as response:
+        with self.rest("POST", path, name=HTTP_SAMPLE + sample_suffix, json=payload) as response:
+            run.http_statuses[response.status_code] += 1
             if response.status_code != 200 or not isinstance(response.js, dict):
                 return
             accepted = response.js.get("events", [])
@@ -163,7 +162,7 @@ class EndToEndWebhook(FastHttpUser):
                 return
             run.acknowledged[event_id] = accepted[0]["run_id"]
 
-    def send_events(self, run):
+    def send_events(self, run, sample_suffix):
         path = os.environ.get("LOAD_HOOK_PATH", "")
         if not path.startswith("/hooks/"):
             raise ValueError("Set LOAD_HOOK_PATH to the published webhook URL")
@@ -174,14 +173,14 @@ class EndToEndWebhook(FastHttpUser):
             for index, event_id in enumerate(run.event_ids()):
                 gevent.sleep(max(0, start + index / run.rate - time.monotonic()))
                 if not pool.full():
-                    pool.spawn(self.submit, run, path, token, event_id)
+                    pool.spawn(self.submit, run, path, token, event_id, sample_suffix)
             gevent.sleep(max(0, start + run.duration - time.monotonic()))
             run.sending_seconds = time.monotonic() - start
             pool.join(raise_error=True)
         finally:
             pool.kill()
 
-    def reconcile(self, run):
+    def reconcile(self, run, sample_suffix):
         rows = collect_runs(run)
         orders = collect_orders(run)
         failures = Counter()
@@ -196,7 +195,7 @@ class EndToEndWebhook(FastHttpUser):
                 latencies.append(latency)
             self.environment.events.request.fire(
                 request_type="E2E",
-                name=E2E_SAMPLE,
+                name=E2E_SAMPLE + sample_suffix,
                 response_time=latency,
                 response_length=0,
                 exception=AssertionError(failure) if failure else None,
@@ -205,6 +204,10 @@ class EndToEndWebhook(FastHttpUser):
         latencies.sort()
         return {
             "inbox": len(rows),
+            "pending_after_drain": len(
+                (rows.keys() | run.acknowledged.keys())
+                - {event_id for event_id, row in rows.items() if row["status"] in TERMINAL}
+            ),
             "succeeded_runs": sum(row["status"] == "succeeded" for row in rows.values()),
             "orders": sum(map(len, orders.values())),
             "duplicates": sum(max(0, len(ids) - 1) for ids in orders.values()),
@@ -213,26 +216,65 @@ class EndToEndWebhook(FastHttpUser):
             "failures": dict(failures),
         }
 
+    def run_stage(self, rate, *, stress=False, repeat=False):
+        options = self.environment.parsed_options
+        run = LoadRun(rate, int(options.load_seconds), int(options.drain_seconds))
+        sample_suffix = ""
+        if stress:
+            sample_suffix = f" [{rate} events/s, repeat]" if repeat else f" [{rate} events/s]"
+        self.send_events(run, sample_suffix)
+        results = self.reconcile(run, sample_suffix)
+        report = {
+            "event_rate": rate,
+            "load_seconds": run.duration,
+            "sending_seconds": round(run.sending_seconds, 3),
+            "planned": run.planned,
+            "sent": len(run.sent),
+            "acknowledged": len(run.acknowledged),
+            "http_statuses": dict(run.http_statuses),
+            **results,
+        }
+        output = RESULTS_DIR / f"{run.prefix.rstrip('-')}-{rate}eps.json"
+        output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        LOG.info("Run report: %s (%s verified of %s)", output, results["verified"], run.planned)
+        return {"report": output.name, "repeat": repeat, **report}
+
+    def run_stress(self):
+        stages = []
+        summary = {"stop_reason": "interrupted", "first_issue_rate": None, "stages": stages}
+        output = RESULTS_DIR / f"locust-stress-{uuid4().hex}.json"
+        try:
+            for rate in STRESS_RATES:
+                stage = self.run_stage(rate, stress=True)
+                stages.append(stage)
+                if not stage["failures"] and not stage["pending_after_drain"]:
+                    continue
+                summary["first_issue_rate"] = rate
+                if stage["pending_after_drain"]:
+                    summary["stop_reason"] = "drain_timeout"
+                else:
+                    summary["stop_reason"] = "first_failure"
+                    stages.append(self.run_stage(rate, stress=True, repeat=True))
+                break
+            else:
+                summary["stop_reason"] = "ceiling_reached"
+        except Exception:
+            summary["stop_reason"] = "test_error"
+            raise
+        finally:
+            output.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            LOG.info("Stress test summary: %s (%s)", output, summary["stop_reason"])
+
     @task
     def run_profile(self):
-        run = self.environment.e2e_run
+        options = self.environment.parsed_options
         try:
-            if run.duration <= 0 or run.drain_timeout <= 0:
+            if int(options.load_seconds) <= 0 or int(options.drain_seconds) <= 0:
                 raise ValueError("Load and drain durations must be positive")
-            self.send_events(run)
-            results = self.reconcile(run)
-            report = {
-                "event_rate": run.rate,
-                "load_seconds": run.duration,
-                "sending_seconds": round(run.sending_seconds, 3),
-                "planned": run.planned,
-                "sent": len(run.sent),
-                "acknowledged": len(run.acknowledged),
-                **results,
-            }
-            output = Path("/results") / f"{run.prefix.rstrip('-')}-{run.rate}eps.json"
-            output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-            LOG.info("Run report: %s (%s verified of %s)", output, results["verified"], run.planned)
+            if options.load_profile == "stress":
+                self.run_stress()
+            else:
+                self.run_stage(int(options.event_rate))
         except Exception as error:
             LOG.exception("Load run could not complete")
             self.environment.events.request.fire(
@@ -244,5 +286,5 @@ class EndToEndWebhook(FastHttpUser):
                 context={},
             )
         finally:
-            run.finished = True
+            self.environment.e2e_finished = True
         raise StopUser
