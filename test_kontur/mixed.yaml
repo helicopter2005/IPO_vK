@@ -1,0 +1,17 @@
+services:
+  fixtures:
+    image: integration-platform:loadtest-local
+    entrypoint: ["python", "-m", "uvicorn", "fixtures:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+    working_dir: /bench
+    volumes:
+      - ./mixed:/bench:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health').close()"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  locust:
+    environment:
+      BENCH_API_KEY: ${API_KEY:?Configure test_kontur/.env}
+    volumes:
+      - ./mixed:/bench:ro
